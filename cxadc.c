@@ -29,6 +29,8 @@
 #include <linux/uaccess.h>
 #include <linux/moduleparam.h>
 #include <linux/fs.h>
+#include <linux/delay.h>          /* CXADC_V3 */
+#include <linux/sched/signal.h>  /* CXADC_V3 */
 #include <linux/mm.h>
 
 /*
@@ -586,7 +588,7 @@ static int make_risc_instructions(struct cxadc *ctd)
 			/* If this is the last DMA page, reset counter, otherwise increment it. */
 			(page == (MAX_DMA_PAGE - 1) ? RISC_CNT_RESET : RISC_CNT_INC)|
 			/* If we've filled enough pages, trigger IRQ1. */
-			((((page + 1) % IRQ_PERIOD_IN_PAGES) == 0) ? RISC_IRQ1 : 0);
+			0; /* CXADC_V3: no IRQ1 flags, read() polls memory */
 		*pp++ = dma_addr;
 	}
 
@@ -596,6 +598,70 @@ static int make_risc_instructions(struct cxadc *ctd)
 	cx_info("end of risc inst 0x%p total size %lu kbyte\n",
 		pp, (unsigned long)((char *)pp - (char *)ctd->risc_inst_virt) / 1024);
 	return 0;
+}
+
+/*
+ * Robustness / diagnostics: do not wait forever for an interrupt that may have been
+ * lost on its way through the card's PCIe-PCI bridge. Poll the DMA page counter instead.
+ */
+#define CXADC_POLL_MS        50   /* timed wait between hardware counter checks */
+#define CXADC_OPEN_TRIES    100   /* ~5 s without the first DMA period completing */
+#define CXADC_STALL_TRIES    80   /* ~4 s without any DMA progress while reading */
+
+static int __maybe_unused cxadc_hw_gpcnt(struct cxadc *ctd)
+{
+	int gp_cnt = cx_read(MO_VBI_GPCNT);
+
+	return gp_cnt & ~(IRQ_PERIOD_IN_PAGES - 1);
+}
+
+static void cxadc_log_regs(struct cxadc *ctd, const char *why)
+{
+	cx_info("%s: gpcnt=0x%x lgpcnt=%d dmacntrl=0x%x vid_intstat=0x%x vid_intmsk=0x%x pci_intstat=0x%x\n",
+		why, cx_read(MO_VBI_GPCNT), atomic_read(&ctd->lgpcnt),
+		cx_read(MO_VID_DMACNTRL), cx_read(MO_VID_INTSTAT),
+		cx_read(MO_VID_INTMSK), cx_read(MO_PCI_INTSTAT));
+}
+
+/*
+ * CXADC_V3: (re)initialise DMA channel 24 from scratch and start the RISC engine.
+ * Called from open(): the DMA only runs while the device is open.
+ */
+#define CXADC_V3_STALL_POLLS 6000   /* ~3-6 s without a new page */
+
+static void cxadc_dma_start(struct cxadc *ctd)
+{
+	unsigned int zi;
+	int i;
+
+	disable_card(ctd);   /* masks interrupts, stops FIFO and RISC, clears pending status */
+
+	/* the ring starts empty: a freshly written page is recognised by its non-zero tail */
+	for (i = 0; i < MAX_DMA_PAGE; i++)
+		if (ctd->pgvec_virt[i])
+			memset(ctd->pgvec_virt[i], 0, PAGE_SIZE);
+
+	create_cdt_table(ctd, NUMBER_OF_CLUSTER_BUFFER, CLUSTER_BUFFER_SIZE,
+		CLUSTER_BUFFER_BASE, CDT_BASE);
+	cx_write(MO_DMA24_CNT1, (CLUSTER_BUFFER_SIZE/8-1));
+	cx_write(MO_DMA24_PTR2, CDT_BASE);
+	cx_write(MO_DMA24_CNT2, 2*NUMBER_OF_CLUSTER_BUFFER);
+	cx_write(MO_DMA24_PTR1, CLUSTER_BUFFER_BASE);
+
+	cx_write(CHN24_CMDS_BASE, ctd->risc_inst_phy);
+	cx_write(CHN24_CMDS_BASE+4, CDT_BASE);
+	cx_write(CHN24_CMDS_BASE+8, 2*NUMBER_OF_CLUSTER_BUFFER);
+	cx_write(CHN24_CMDS_BASE+12, RISC_INST_QUEUE);
+	cx_write(CHN24_CMDS_BASE+16, 0x40);
+	for (zi = 20; zi < 64; zi += 4)
+		cx_write(CHN24_CMDS_BASE + zi, 0);
+
+	msleep(5);   /* let the PLL/clock settle before the engine starts */
+
+	/* run risc */
+	cx_write(MO_DEV_CNTRL2, 1<<5);
+	/* enable fifo and risc */
+	cx_write(MO_VID_DMACNTRL, ((1<<7)|(1<<3)));
 }
 
 static int cxadc_char_open(struct inode *inode, struct file *file)
@@ -696,30 +762,19 @@ static int cxadc_char_open(struct inode *inode, struct file *file)
 
 	file->private_data = ctd;
 
-	atomic_set(&ctd->lgpcnt, -1);
-	cx_write(MO_PCI_INTMSK, 1); /* enable interrupt */
+	/* CXADC_V3: no interrupts, no MMIO while capturing: start the DMA from a zeroed ring and let read() poll memory */
+	rv = 0;
+	cxadc_dma_start(ctd);
+	ctd->initial_page = 0;   /* the RISC program begins at page 0 */
 
-	rv = wait_event_interruptible(ctd->readQ, atomic_read(&ctd->lgpcnt) != -1);
-	if (rv) {
-		cx_write(MO_PCI_INTMSK, 0);
-
-		mutex_lock(&ctd->lock);
-		ctd->in_use = false;
-		mutex_unlock(&ctd->lock);
-
-		return rv;
-	}
-
-	ctd->initial_page = atomic_read(&ctd->lgpcnt);
-
-	return 0;
+	return rv;
 }
 
 static int cxadc_char_release(struct inode *inode, struct file *file)
 {
 	struct cxadc *ctd = file->private_data;
 
-	cx_write(MO_PCI_INTMSK, 0);
+	disable_card(ctd);   /* CXADC_V3: stop the DMA when the device is closed */
 
 	mutex_lock(&ctd->lock);
 	ctd->in_use = false;
@@ -727,70 +782,57 @@ static int cxadc_char_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/*
+ * CXADC_V3: polling reader. No interrupts and no MMIO while capturing.
+ * A ring page is complete once its last 8 bytes are non-zero: the ring is zeroed when the DMA starts and each
+ * page is zeroed again after it has been copied out. The DMA fills pages strictly in order.
+ */
+static bool cxadc_page_ready(struct cxadc *ctd, unsigned int pnum)
+{
+	const u64 *tail = (const u64 *)((u8 *)ctd->pgvec_virt[pnum] + PAGE_SIZE - sizeof(u64));
+
+	return READ_ONCE(*tail) != 0;
+}
+
 static ssize_t cxadc_char_read(struct file *file, char __user *tgt,
 		size_t count, loff_t *offset)
 {
 	struct cxadc *ctd = file->private_data;
-	unsigned int rv = 0;
-	unsigned int pnum;
-	int gp_cnt;
-
-	pnum = (*offset % VBI_DMA_BUFF_SIZE) / PAGE_SIZE;
-	pnum += ctd->initial_page;
-	pnum %= MAX_DMA_PAGE;
-
-	gp_cnt = atomic_read(&ctd->lgpcnt);
-
-	if ((pnum == gp_cnt) && (file->f_flags & O_NONBLOCK))
-		return rv;
+	ssize_t rv = 0;
+	unsigned int idle = 0;
 
 	while (count) {
-		while ((count > 0) && (pnum != gp_cnt)) {
-			unsigned int len;
+		unsigned int in_page = *offset % PAGE_SIZE;
+		unsigned int pnum = ((*offset % VBI_DMA_BUFF_SIZE) / PAGE_SIZE + ctd->initial_page) % MAX_DMA_PAGE;
+		unsigned int len;
 
-			/* handle partial pages for either reason */
-			len = (*offset % PAGE_SIZE) ? (PAGE_SIZE - (*offset % PAGE_SIZE)) : PAGE_SIZE;
+		if (cxadc_page_ready(ctd, pnum)) {
+			dma_rmb();
+			len = PAGE_SIZE - in_page;
 			if (len > count)
 				len = count;
-
-			if (copy_to_user(tgt, ctd->pgvec_virt[pnum] + (*offset % PAGE_SIZE), len))
-				return -EFAULT;
-			memset(ctd->pgvec_virt[pnum] + (*offset % PAGE_SIZE), 0, len);
-
+			if (copy_to_user(tgt, (u8 *)ctd->pgvec_virt[pnum] + in_page, len))
+				return rv ? rv : -EFAULT;
+			if (in_page + len == PAGE_SIZE)
+				memset(ctd->pgvec_virt[pnum], 0, PAGE_SIZE);
 			count -= len;
 			tgt += len;
 			*offset += len;
 			rv += len;
-
-			pnum = (*offset % VBI_DMA_BUFF_SIZE) / PAGE_SIZE;
-			pnum += ctd->initial_page;
-			pnum %= MAX_DMA_PAGE;
+			idle = 0;
+			continue;
 		}
-		/*
-		 * adding code to allow level change during read, have tested, works with CAV capture
-		 * script i have been working on
-		 */
-		if (ctd->level < 0)
-			ctd->level = 0;
-		if (ctd->level > 31)
-			ctd->level = 31;
-		cx_write(MO_AGC_GAIN_ADJ4, (ctd->sixdb<<23)|(0<<22)|(0<<21)|(ctd->level<<16)|(0xff<<8)|(0x0<<0));
-		cx_write(MO_AGC_SYNC_TIP3, (0x1e48<<16)|(0xff<<8)|(ctd->center_offset));
 
-		if (count) {
-			int rv2;
-
-			if (file->f_flags & O_NONBLOCK)
-				return rv;
-
-			rv2 = wait_event_interruptible(ctd->readQ, atomic_read(&ctd->lgpcnt) != gp_cnt);
-			if (rv2) {
-				return rv ? rv : rv2;
-			}
-
-			gp_cnt = atomic_read(&ctd->lgpcnt);
+		if (file->f_flags & O_NONBLOCK)
+			return rv ? rv : -EAGAIN;
+		if (signal_pending(current))
+			return rv ? rv : -ERESTARTSYS;
+		if (++idle >= CXADC_V3_STALL_POLLS) {
+			cxadc_log_regs(ctd, "v3 read: no new page, giving up");
+			return rv ? rv : -EIO;
 		}
-	};
+		usleep_range(500, 1000);
+	}
 
 	return rv;
 }
@@ -826,7 +868,15 @@ static const struct file_operations cxadc_char_fops = {
 	.read     = cxadc_char_read,
 };
 
+static irqreturn_t __maybe_unused cxadc_irq_original(int irq, void *dev_id);
+
+/* CXADC_V3: this variant never enables the card's interrupts; the handler must not touch the card */
 static irqreturn_t cxadc_irq(int irq, void *dev_id)
+{
+	return IRQ_NONE;
+}
+
+static irqreturn_t __maybe_unused cxadc_irq_original(int irq, void *dev_id)
 {
 	struct cxadc *ctd = dev_id;
 	u32 allstat = cx_read(MO_VID_INTSTAT);
@@ -1000,6 +1050,8 @@ static int cxadc_probe(struct pci_dev *pci_dev,
 	cx_write(MO_DMA24_PTR2, CDT_BASE);
 	/* size of cdt in qword */
 	cx_write(MO_DMA24_CNT2, 2*NUMBER_OF_CLUSTER_BUFFER);
+	/* CXADC_V1: FIFO start pointer, as the stock cx88 driver programs it */
+	cx_write(MO_DMA24_PTR1, CLUSTER_BUFFER_BASE);
 
 	/* clear interrupt */
 	intstat = cx_read(MO_VID_INTSTAT);
@@ -1011,6 +1063,13 @@ static int cxadc_probe(struct pci_dev *pci_dev,
 	cx_write(CHN24_CMDS_BASE+12, RISC_INST_QUEUE);
 
 	cx_write(CHN24_CMDS_BASE+16, 0x40);
+	/* CXADC_V1: clear the rest of the 64-byte command block, as the stock cx88 driver does */
+	{
+		unsigned int zi;
+
+		for (zi = 20; zi < 64; zi += 4)
+			cx_write(CHN24_CMDS_BASE + zi, 0);
+	}
 
 	/* source select (see datasheet on how to change adc source) */
 	ctd->vmux &= 3;/* default vmux=1 */
@@ -1041,10 +1100,7 @@ static int cxadc_probe(struct pci_dev *pci_dev,
 	/* power down audio and chroma DAC+ADC */
 	cx_write(MO_AFECFG_IO, 0x12);
 
-	/* run risc */
-	cx_write(MO_DEV_CNTRL2, 1<<5);
-	/* enable fifo and risc */
-	cx_write(MO_VID_DMACNTRL, ((1<<7)|(1<<3)));
+	/* CXADC_V3: the DMA is started in open(), not at probe/resume */
 
 	rc = request_irq(ctd->irq, cxadc_irq, IRQF_SHARED, "cxadc", ctd);
 	if (rc < 0) {
@@ -1278,6 +1334,8 @@ static int cxadc_resume(struct pci_dev *pci_dev)
 	cx_write(MO_DMA24_PTR2, CDT_BASE);
 	/* size of cdt in qword */
 	cx_write(MO_DMA24_CNT2, 2*NUMBER_OF_CLUSTER_BUFFER);
+	/* CXADC_V1: FIFO start pointer, as the stock cx88 driver programs it */
+	cx_write(MO_DMA24_PTR1, CLUSTER_BUFFER_BASE);
 
 	/* clear interrupt */
 	intstat = cx_read(MO_VID_INTSTAT);
@@ -1289,6 +1347,13 @@ static int cxadc_resume(struct pci_dev *pci_dev)
 	cx_write(CHN24_CMDS_BASE+12, RISC_INST_QUEUE);
 
 	cx_write(CHN24_CMDS_BASE+16, 0x40);
+	/* CXADC_V1: clear the rest of the 64-byte command block, as the stock cx88 driver does */
+	{
+		unsigned int zi;
+
+		for (zi = 20; zi < 64; zi += 4)
+			cx_write(CHN24_CMDS_BASE + zi, 0);
+	}
 
 	/* source select (see datasheet on how to change adc source) */
 	ctd->vmux &= 3;/* default vmux=1 */
@@ -1319,10 +1384,7 @@ static int cxadc_resume(struct pci_dev *pci_dev)
 	/* power down audio and chroma DAC+ADC */
 	cx_write(MO_AFECFG_IO, 0x12);
 
-	/* run risc */
-	cx_write(MO_DEV_CNTRL2, 1<<5);
-	/* enable fifo and risc */
-	cx_write(MO_VID_DMACNTRL, ((1<<7)|(1<<3)));
+	/* CXADC_V3: the DMA is started in open(), not at probe/resume */
 	if (ctd->tenxfsc < 10) {
 	//old code for old parameter compatibility
 		switch (ctd->tenxfsc) {
