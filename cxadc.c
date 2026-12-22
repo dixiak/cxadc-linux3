@@ -1065,6 +1065,8 @@ static int cxadc_probe(struct pci_dev *pci_dev,
 	cx_write(MO_DMA24_PTR2, CDT_BASE);
 	/* size of cdt in qword */
 	cx_write(MO_DMA24_CNT2, 2*NUMBER_OF_CLUSTER_BUFFER);
+	/* CXADC_V1: FIFO start pointer, as the stock cx88 driver programs it */
+	cx_write(MO_DMA24_PTR1, CLUSTER_BUFFER_BASE);
 
 	/* clear interrupt */
 	intstat = cx_read(MO_VID_INTSTAT);
@@ -1076,6 +1078,13 @@ static int cxadc_probe(struct pci_dev *pci_dev,
 	cx_write(CHN24_CMDS_BASE+12, RISC_INST_QUEUE);
 
 	cx_write(CHN24_CMDS_BASE+16, 0x40);
+	/* CXADC_V1: clear the rest of the 64-byte command block, as the stock cx88 driver does */
+	{
+		unsigned int zi;
+
+		for (zi = 20; zi < 64; zi += 4)
+			cx_write(CHN24_CMDS_BASE + zi, 0);
+	}
 
 	/* source select (see datasheet on how to change adc source) */
 	ctd->vmux &= 3;/* default vmux=1 */
@@ -1343,6 +1352,8 @@ static int cxadc_resume(struct pci_dev *pci_dev)
 	cx_write(MO_DMA24_PTR2, CDT_BASE);
 	/* size of cdt in qword */
 	cx_write(MO_DMA24_CNT2, 2*NUMBER_OF_CLUSTER_BUFFER);
+	/* CXADC_V1: FIFO start pointer, as the stock cx88 driver programs it */
+	cx_write(MO_DMA24_PTR1, CLUSTER_BUFFER_BASE);
 
 	/* clear interrupt */
 	intstat = cx_read(MO_VID_INTSTAT);
@@ -1354,6 +1365,13 @@ static int cxadc_resume(struct pci_dev *pci_dev)
 	cx_write(CHN24_CMDS_BASE+12, RISC_INST_QUEUE);
 
 	cx_write(CHN24_CMDS_BASE+16, 0x40);
+	/* CXADC_V1: clear the rest of the 64-byte command block, as the stock cx88 driver does */
+	{
+		unsigned int zi;
+
+		for (zi = 20; zi < 64; zi += 4)
+			cx_write(CHN24_CMDS_BASE + zi, 0);
+	}
 
 	/* source select (see datasheet on how to change adc source) */
 	ctd->vmux &= 3;/* default vmux=1 */
