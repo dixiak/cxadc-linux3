@@ -598,6 +598,29 @@ static int make_risc_instructions(struct cxadc *ctd)
 	return 0;
 }
 
+/*
+ * Robustness / diagnostics: do not wait forever for an interrupt that may have been
+ * lost on its way through the card's PCIe-PCI bridge. Poll the DMA page counter instead.
+ */
+#define CXADC_POLL_MS        50   /* timed wait between hardware counter checks */
+#define CXADC_OPEN_TRIES    100   /* ~5 s without the first DMA period completing */
+#define CXADC_STALL_TRIES    80   /* ~4 s without any DMA progress while reading */
+
+static int cxadc_hw_gpcnt(struct cxadc *ctd)
+{
+	int gp_cnt = cx_read(MO_VBI_GPCNT);
+
+	return gp_cnt & ~(IRQ_PERIOD_IN_PAGES - 1);
+}
+
+static void cxadc_log_regs(struct cxadc *ctd, const char *why)
+{
+	cx_info("%s: gpcnt=0x%x lgpcnt=%d dmacntrl=0x%x vid_intstat=0x%x vid_intmsk=0x%x pci_intstat=0x%x\n",
+		why, cx_read(MO_VBI_GPCNT), atomic_read(&ctd->lgpcnt),
+		cx_read(MO_VID_DMACNTRL), cx_read(MO_VID_INTSTAT),
+		cx_read(MO_VID_INTMSK), cx_read(MO_PCI_INTSTAT));
+}
+
 static int cxadc_char_open(struct inode *inode, struct file *file)
 {
 	int minor = iminor(inode);
@@ -699,7 +722,32 @@ static int cxadc_char_open(struct inode *inode, struct file *file)
 	atomic_set(&ctd->lgpcnt, -1);
 	cx_write(MO_PCI_INTMSK, 1); /* enable interrupt */
 
-	rv = wait_event_interruptible(ctd->readQ, atomic_read(&ctd->lgpcnt) != -1);
+	{
+		int tries = 0;
+
+		for (;;) {
+			rv = wait_event_interruptible_timeout(ctd->readQ,
+				atomic_read(&ctd->lgpcnt) != -1, msecs_to_jiffies(CXADC_POLL_MS));
+			if (rv < 0)
+				break;			/* interrupted by a signal */
+			if (rv > 0 || atomic_read(&ctd->lgpcnt) != -1) {
+				rv = 0;			/* woken by the interrupt */
+				break;
+			}
+			/* timed out: has the DMA made progress without us seeing the interrupt? */
+			if (cxadc_hw_gpcnt(ctd) > 0) {
+				cxadc_log_regs(ctd, "open: first interrupt lost, DMA is running, recovering");
+				atomic_set(&ctd->lgpcnt, cxadc_hw_gpcnt(ctd));
+				rv = 0;
+				break;
+			}
+			if (++tries >= CXADC_OPEN_TRIES) {
+				cxadc_log_regs(ctd, "open: DMA never started, giving up");
+				rv = -EIO;
+				break;
+			}
+		}
+	}
 	if (rv) {
 		cx_write(MO_PCI_INTMSK, 0);
 
@@ -734,6 +782,7 @@ static ssize_t cxadc_char_read(struct file *file, char __user *tgt,
 	unsigned int rv = 0;
 	unsigned int pnum;
 	int gp_cnt;
+	int idle = 0;
 
 	pnum = (*offset % VBI_DMA_BUFF_SIZE) / PAGE_SIZE;
 	pnum += ctd->initial_page;
@@ -783,9 +832,25 @@ static ssize_t cxadc_char_read(struct file *file, char __user *tgt,
 			if (file->f_flags & O_NONBLOCK)
 				return rv;
 
-			rv2 = wait_event_interruptible(ctd->readQ, atomic_read(&ctd->lgpcnt) != gp_cnt);
-			if (rv2) {
-				return rv ? rv : rv2;
+			rv2 = wait_event_interruptible_timeout(ctd->readQ,
+				atomic_read(&ctd->lgpcnt) != gp_cnt, msecs_to_jiffies(CXADC_POLL_MS));
+			if (rv2 < 0)
+				return rv ? rv : rv2;	/* interrupted by a signal */
+			if (rv2 == 0 && atomic_read(&ctd->lgpcnt) == gp_cnt) {
+				/* timed out: was an interrupt lost, or has the DMA really stopped? */
+				int hw = cxadc_hw_gpcnt(ctd);
+
+				if (hw != gp_cnt) {
+					if (idle == 0)
+						cxadc_log_regs(ctd, "read: interrupt lost but DMA is running, recovering by polling");
+					atomic_set(&ctd->lgpcnt, hw);
+					idle = 0;
+				} else if (++idle >= CXADC_STALL_TRIES) {
+					cxadc_log_regs(ctd, "read: no DMA progress, giving up");
+					return rv ? rv : -EIO;
+				}
+			} else {
+				idle = 0;
 			}
 
 			gp_cnt = atomic_read(&ctd->lgpcnt);
